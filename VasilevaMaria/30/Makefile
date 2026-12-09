@@ -1,16 +1,16 @@
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -O2
-TARGETS = server30 client30
+LDFLAGS = -lsocket -lnsl
 
-all: $(TARGETS)
+all: server30 client30
 
 server30: server30.c
-	$(CC) $(CFLAGS) -o $@ $<
+	gcc $(CFLAGS) -o server30 server30.c $(LDFLAGS)
 
 client30: client30.c
-	$(CC) $(CFLAGS) -o $@ $<
+	gcc $(CFLAGS) -o client30 client30.c $(LDFLAGS)
 
 clean:
-	rm -f $(TARGETS)
+	rm -f server30 client30 socket
 
 .PHONY: all clean

@@ -1,55 +1,49 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
-#include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <signal.h>
 
-#define SOCKET_PATH "/tmp/os_task30.sock"
+#define SOCKET_PATH "./socket"
+#define BUF_SIZE 1024
 
-int main(void)
-{
-    int fd;
+int main() {
+    int sock_fd;
     struct sockaddr_un addr;
-    char buffer[1024];
+    char buffer[BUF_SIZE];
 
-    fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd == -1) {
-        perror("socket");
-        return EXIT_FAILURE;
-    }
+    signal(SIGPIPE, SIG_IGN);
+
+    sock_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock_fd == -1) { perror("socket"); exit(EXIT_FAILURE); }
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", SOCKET_PATH);
+    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1) {
-        perror("connect");
-        close(fd);
-        return EXIT_FAILURE;
+    if (connect(sock_fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
+        perror("connect"); close(sock_fd); exit(EXIT_FAILURE);
     }
 
-    printf("Enter text. Press Ctrl+D to finish:\n");
+    printf("Подключено к серверу. Введите текст (пустая строка — выход):\n");
 
-    while (fgets(buffer, sizeof(buffer), stdin) != NULL) {
-        size_t length = strlen(buffer);
-        size_t sent = 0;
+    while (1) {
+        printf("> ");
+        fflush(stdout);
 
-        while (sent < length) {
-            ssize_t n = write(fd, buffer + sent, length - sent);
-
-            if (n == -1) {
-                perror("write");
-                close(fd);
-                return EXIT_FAILURE;
-            }
-
-            sent += (size_t)n;
+        if (fgets(buffer, sizeof(buffer), stdin) == NULL) {
+            break;
         }
+
+        if (buffer[0] == '\n' || buffer[0] == '\0') {
+            break;
+        }
+
+        write(sock_fd, buffer, strlen(buffer));
     }
 
-    close(fd);
-    return EXIT_SUCCESS;
+    close(sock_fd);
+    return 0;
 }

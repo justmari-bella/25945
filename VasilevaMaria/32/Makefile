@@ -1,16 +1,16 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -std=c99 -O2
-TARGETS = server32 client32
+CFLAGS = -Wall -Wextra -std=c99 -O2 -D_POSIX_C_SOURCE=200112L
+LDFLAGS = -lsocket -lnsl -lrt
 
-all: $(TARGETS)
+all: server32 client32
 
 server32: server32.c
-	$(CC) $(CFLAGS) -o $@ $< -lrt
+	gcc $(CFLAGS) -o server32 server32.c $(LDFLAGS)
 
 client32: client32.c
-	$(CC) $(CFLAGS) -o $@ $<
+	gcc $(CFLAGS) -o client32 client32.c $(LDFLAGS)
 
 clean:
-	rm -f $(TARGETS)
+	rm -f server32 client32 socket
 
 .PHONY: all clean

@@ -1,114 +1,139 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <ctype.h>
 #include <string.h>
-#include <sys/types.h>
+#include <ctype.h>
+#include <errno.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <sys/select.h>
-#include <signal.h>
+#include <poll.h>
+#include <time.h>
 
-#define SOCKET_PATH "/tmp/os_task31.sock"
+#define SOCKET_PATH "./socket"
+#define BUF_SIZE 1024
+#define MAX_CLIENTS 10
 
-int main(void)
-{
+volatile sig_atomic_t stop = 0;
+
+void handle_sigint(int sig) { (void)sig; stop = 1; }
+
+void play_morse(const char *pattern) {
+    char bell = '\a';
+    struct timespec ts_beep = {0, 200000 * 1000};
+    struct timespec ts_pause = {1, 0};
+
+    for (size_t i = 0; pattern[i] != '\0'; i++) {
+        if (pattern[i] == '-') {
+            write(STDOUT_FILENO, &bell, 1);
+            fflush(stdout);
+            nanosleep(&ts_beep, NULL);
+        } else if (pattern[i] == '.') {
+            nanosleep(&ts_pause, NULL);
+        }
+    }
+}
+
+int main() {
     int server_fd;
     struct sockaddr_un addr;
-    fd_set active, readable;
-    char buffer[1024];
+    struct pollfd fds[MAX_CLIENTS + 1];
+    int nfds = 1;
+    int client_count = 0;
 
+    signal(SIGINT, handle_sigint);
     signal(SIGPIPE, SIG_IGN);
 
-    server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (server_fd == -1) {
-        perror("socket");
-        return EXIT_FAILURE;
-    }
-
     unlink(SOCKET_PATH);
+
+    server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (server_fd == -1) { perror("socket"); exit(EXIT_FAILURE); }
+
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", SOCKET_PATH);
+    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) == -1 ||
-        listen(server_fd, 16) == -1) {
-        perror("bind/listen");
-        close(server_fd);
-        unlink(SOCKET_PATH);
-        return EXIT_FAILURE;
+    if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
+        perror("bind"); close(server_fd); exit(EXIT_FAILURE);
     }
 
-    FD_ZERO(&active);
-    FD_SET(server_fd, &active);
+    if (listen(server_fd, 5) == -1) {
+        perror("listen"); close(server_fd); exit(EXIT_FAILURE);
+    }
 
-    printf("Multi-client server listening at %s\n", SOCKET_PATH);
-    fflush(stdout);
+    printf("[СЕРВЕР] Запущен. Ожидание подключений на %s...\n", SOCKET_PATH);
+    printf("[СЕРВЕР] Нажмите Ctrl+C для остановки.\n");
 
-    for (;;) {
-        readable = active;
+    fds[0].fd = server_fd;
+    fds[0].events = POLLIN;
+    for (int i = 1; i <= MAX_CLIENTS; i++) fds[i].fd = -1;
 
-        if (select(FD_SETSIZE, &readable, NULL, NULL, NULL) == -1) {
-            perror("select");
-            break;
+    while (!stop) {
+        int ret = poll(fds, nfds, 1000);
+        if (ret == -1) {
+            if (errno == EINTR) continue;
+            perror("poll"); break;
         }
+        if (ret == 0) continue;
 
-        for (int fd = 0; fd < FD_SETSIZE; fd++) {
-            if (!FD_ISSET(fd, &readable))
-                continue;
-
-            if (fd == server_fd) {
-                int client_fd = accept(server_fd, NULL, NULL);
-
-                if (client_fd == -1) {
-                    perror("accept");
-                    continue;
-                }
-
-                if (client_fd >= FD_SETSIZE) {
-                    fprintf(stderr, "Too many file descriptors\n");
-                    close(client_fd);
-                    continue;
-                }
-
-                FD_SET(client_fd, &active);
-            } else {
-                ssize_t n = read(fd, buffer, sizeof(buffer));
-
-                if (n <= 0) {
-                    if (n == -1)
-                        perror("read");
-
-                    close(fd);
-                    FD_CLR(fd, &active);
-                    continue;
-                }
-
-                for (ssize_t i = 0; i < n; i++)
-                    buffer[i] =
-                        (char)toupper((unsigned char)buffer[i]);
-
-                size_t sent = 0;
-                while (sent < (size_t)n) {
-                    ssize_t w = write(STDOUT_FILENO,
-                                      buffer + sent,
-                                      (size_t)n - sent);
-                    if (w == -1) {
-                        perror("write");
-                        break;
+        for (int i = 0; i < nfds; i++) {
+            if (fds[i].fd == -1) continue;
+            if (fds[i].revents & POLLIN) {
+                if (fds[i].fd == server_fd) {
+                    int client_fd = accept(server_fd, NULL, NULL);
+                    if (client_fd == -1) { perror("accept"); continue; }
+                    int slot = -1;
+                    for (int j = 1; j <= MAX_CLIENTS; j++)
+                        if (fds[j].fd == -1) { slot = j; break; }
+                    if (slot == -1) {
+                        printf("[СЕРВЕР] Слишком много клиентов. Отклоняем.\n");
+                        close(client_fd);
+                    } else {
+                        fds[slot].fd = client_fd;
+                        fds[slot].events = POLLIN;
+                        if (slot >= nfds) nfds = slot + 1;
+                        client_count++;
+                        printf("[СЕРВЕР] Новый клиент подключен (fd=%d). Всего: %d\n", client_fd, client_count);
                     }
-                    sent += (size_t)w;
+                } else {
+                    char buffer[BUF_SIZE];
+                    ssize_t bytes_read = read(fds[i].fd, buffer, sizeof(buffer) - 1);
+                    if (bytes_read > 0) {
+                        buffer[bytes_read] = '\0';
+
+                        if (strncmp(buffer, "MORSE:", 6) == 0) {
+                            printf("[СЕРВЕР] Получен Морзе от клиента %d\n", fds[i].fd);
+                            play_morse(buffer + 6);
+                        } else {
+                            for (ssize_t j = 0; j < bytes_read; j++)
+                                buffer[j] = toupper((unsigned char)buffer[j]);
+                            printf("[Клиент %d]: %s", fds[i].fd, buffer);
+                        }
+                        fflush(stdout);
+                    } else if (bytes_read == 0) {
+                        printf("[СЕРВЕР] Клиент %d отключился.\n", fds[i].fd);
+                        close(fds[i].fd);
+                        fds[i].fd = -1;
+                        client_count--;
+                        printf("[СЕРВЕР] Осталось клиентов: %d\n", client_count);
+                        while (nfds > 1 && fds[nfds - 1].fd == -1) nfds--;
+                    } else {
+                        if (errno != EINTR) {
+                            perror("read");
+                            close(fds[i].fd);
+                            fds[i].fd = -1;
+                            client_count--;
+                        }
+                    }
                 }
             }
         }
     }
 
-    for (int fd = 0; fd < FD_SETSIZE; fd++) {
-        if (FD_ISSET(fd, &active))
-            close(fd);
-    }
-
+    for (int i = 1; i < nfds; i++)
+        if (fds[i].fd != -1) close(fds[i].fd);
+    close(server_fd);
     unlink(SOCKET_PATH);
-    return EXIT_FAILURE;
+    printf("\n[СЕРВЕР] Завершение работы.\n");
+    return 0;
 }

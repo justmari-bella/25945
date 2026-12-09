@@ -19,7 +19,7 @@ static void make_permissions(mode_t mode, char p[11])
     else if (S_ISREG(mode))
         p[0] = '-';
     else if (S_ISLNK(mode))
-        p[0] = 'l';
+        p[0] = '?';
     else
         p[0] = '?';
 
@@ -104,10 +104,10 @@ int main(int argc, char *argv[])
                owner_name,
                group_name);
 
-        if (S_ISREG(st.st_mode))
-            printf("%10lld ", (long long)st.st_size);
-        else
-            printf("%10s ", "");
+        
+        printf("%10lld ", (long long)st.st_size);
+        
+        
 
         printf("%-12s %s\n", date, name);
     }

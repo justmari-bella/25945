@@ -1,247 +1,193 @@
-
-#define _POSIX_C_SOURCE 200809L
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <ctype.h>
 #include <string.h>
+#include <ctype.h>
 #include <errno.h>
 #include <signal.h>
+#include <fcntl.h>
 #include <aio.h>
-#include <time.h>
-#include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 
-#define SOCKET_PATH "/tmp/os_task32.sock"
-#define MAX_CLIENTS 32
-#define BUFFER_SIZE 1024
+#define SOCKET_PATH "./socket"
+#define MAX_CLIENTS 100
+#define BUF_SIZE 2048
+
+volatile sig_atomic_t keep_running = 1;
 
 struct client {
     int fd;
+    int id;
+    struct aiocb cb;
+    char byte;
+    char line[BUF_SIZE];
+    size_t line_len;
     int active;
-    struct aiocb request;
-    char buffer[BUFFER_SIZE];
 };
 
-static struct client clients[MAX_CLIENTS];
+struct client clients[MAX_CLIENTS];
+int client_count = 0;
+int next_id = 1;
 
-static int start_read(struct client *c)
-{
-    memset(&c->request, 0, sizeof(c->request));
+void handle_sigint(int sig) { (void)sig; keep_running = 0; }
 
-    c->request.aio_fildes = c->fd;
-    c->request.aio_buf = c->buffer;
-    c->request.aio_nbytes = sizeof(c->buffer);
-    c->request.aio_offset = 0;
+void play_morse(const char *pattern) {
+    char bell = '\a';
+    struct timespec ts_beep = {0, 200000 * 1000};
+    struct timespec ts_pause = {1, 0};
 
-    c->request.aio_sigevent.sigev_notify = SIGEV_SIGNAL;
-    c->request.aio_sigevent.sigev_signo = SIGUSR1;
-    c->request.aio_sigevent.sigev_value.sival_ptr = c;
-
-    if (aio_read(&c->request) == -1) {
-        perror("aio_read");
-        return -1;
-    }
-
-    return 0;
-}
-
-static void close_client(struct client *c)
-{
-    if (c->active) {
-        close(c->fd);
-        c->active = 0;
-        c->fd = -1;
+    for (size_t i = 0; pattern[i] != '\0'; i++) {
+        if (pattern[i] == '-') {
+            write(STDOUT_FILENO, &bell, 1);
+            fflush(stdout);
+            nanosleep(&ts_beep, NULL);
+        } else if (pattern[i] == '.') {
+            nanosleep(&ts_pause, NULL);
+        }
     }
 }
 
-int main(void)
-{
+void arm_read(int slot) {
+    struct client *c = &clients[slot];
+    memset(&c->cb, 0, sizeof(struct aiocb));
+    c->cb.aio_fildes = c->fd;
+    c->cb.aio_buf = &c->byte;
+    c->cb.aio_nbytes = 1;
+    c->cb.aio_offset = 0;
+    c->cb.aio_sigevent.sigev_notify = SIGEV_NONE;
+
+    if (aio_read(&c->cb) == -1) {
+        if (errno != EAGAIN && errno != EINPROGRESS) {
+            perror("aio_read");
+            close(c->fd);
+            c->fd = -1;
+            c->active = 0;
+            client_count--;
+        }
+    }
+}
+
+void process_line(int slot) {
+    struct client *c = &clients[slot];
+    if (c->line_len == 0) return;
+
+    c->line[c->line_len] = '\0';
+
+    if (strncmp(c->line, "MORSE:", 6) == 0) {
+        printf("[СЕРВЕР] Получен Морзе от клиента %d\n", c->id);
+        play_morse(c->line + 6);
+    } else {
+        for (size_t i = 0; i < c->line_len; i++)
+            c->line[i] = toupper((unsigned char)c->line[i]);
+        printf("[Клиент %d]: %s", c->id, c->line);
+        fflush(stdout);
+    }
+
+    c->line_len = 0;
+}
+
+int main() {
     int server_fd;
     struct sockaddr_un addr;
-    struct sigaction sa;
-    sigset_t signals;
-    struct timespec timeout;
 
-    memset(clients, 0, sizeof(clients));
-    for (int i = 0; i < MAX_CLIENTS; i++)
-        clients[i].fd = -1;
-
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = SIG_IGN;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGPIPE, &sa, NULL);
-
-    /*
-     * Блокируем SIGUSR1, чтобы получать уведомления через
-     * sigtimedwait(), а не выполнять обработчик сигнала.
-     */
-    sigemptyset(&signals);
-    sigaddset(&signals, SIGUSR1);
-
-    if (sigprocmask(SIG_BLOCK, &signals, NULL) == -1) {
-        perror("sigprocmask");
-        return EXIT_FAILURE;
-    }
-
-    server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (server_fd == -1) {
-        perror("socket");
-        return EXIT_FAILURE;
-    }
+    signal(SIGINT, handle_sigint);
+    signal(SIGTERM, handle_sigint);
+    signal(SIGPIPE, SIG_IGN);
 
     unlink(SOCKET_PATH);
+
+    server_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (server_fd == -1) { perror("socket"); exit(EXIT_FAILURE); }
 
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", SOCKET_PATH);
+    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
 
-    if (bind(server_fd, (struct sockaddr *)&addr, sizeof(addr)) == -1 ||
-        listen(server_fd, 16) == -1) {
-        perror("bind/listen");
-        close(server_fd);
-        unlink(SOCKET_PATH);
-        return EXIT_FAILURE;
+    if (bind(server_fd, (struct sockaddr*)&addr, sizeof(addr)) == -1) {
+        perror("bind"); close(server_fd); exit(EXIT_FAILURE);
     }
 
-    /*
-     * Неблокирующий режим позволяет проверять новые подключения,
-     * пока асинхронные чтения клиентов выполняются.
-     */
+    if (listen(server_fd, 5) == -1) {
+        perror("listen"); close(server_fd); exit(EXIT_FAILURE);
+    }
+
     int flags = fcntl(server_fd, F_GETFL, 0);
-    if (flags == -1 ||
-        fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
-        perror("fcntl");
-        close(server_fd);
-        unlink(SOCKET_PATH);
-        return EXIT_FAILURE;
+    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
+
+    for (int i = 0; i < MAX_CLIENTS; i++) { 
+        clients[i].fd = -1; 
+        clients[i].active = 0; 
+        clients[i].line_len = 0;
     }
 
-    printf("AIO server listening at %s\n", SOCKET_PATH);
-    fflush(stdout);
+    printf("[СЕРВЕР] AIO-сервер запущен на %s\n", SOCKET_PATH);
+    printf("[СЕРВЕР] Ctrl+C для остановки.\n");
 
-    for (;;) {
-        /* Принимаем все ожидающие подключения. */
-        for (;;) {
-            int fd = accept(server_fd, NULL, NULL);
-
-            if (fd == -1) {
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    break;
-                if (errno == EINTR)
-                    continue;
-
-                perror("accept");
-                break;
-            }
-
+    while (keep_running) {
+        int new_fd = accept(server_fd, NULL, NULL);
+        if (new_fd >= 0) {
             int slot = -1;
-            for (int i = 0; i < MAX_CLIENTS; i++) {
-                if (!clients[i].active) {
-                    slot = i;
-                    break;
+            for (int i = 0; i < MAX_CLIENTS; i++)
+                if (clients[i].fd == -1) { slot = i; break; }
+            if (slot == -1) {
+                printf("[СЕРВЕР] Нет свободных слотов. Отклоняем.\n");
+                close(new_fd);
+            } else {
+                int cflags = fcntl(new_fd, F_GETFL, 0);
+                fcntl(new_fd, F_SETFL, cflags & ~O_NONBLOCK);
+                clients[slot].fd = new_fd;
+                clients[slot].id = next_id++;
+                clients[slot].active = 1;
+                clients[slot].line_len = 0;
+                client_count++;
+                printf("[СЕРВЕР] Клиент %d подключён (slot=%d fd=%d). Всего: %d\n",
+                       clients[slot].id, slot, new_fd, client_count);
+                arm_read(slot);
+            }
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            perror("accept");
+        }
+
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (!clients[i].active) continue;
+            int err = aio_error(&clients[i].cb);
+            if (err == EINPROGRESS || err == EAGAIN) continue;
+            if (err != 0 && err != ECANCELED) {
+                printf("[СЕРВЕР] Клиент %d ошибка: %s\n", clients[i].id, strerror(err));
+                close(clients[i].fd); clients[i].fd = -1; clients[i].active = 0; client_count--;
+                continue;
+            }
+            if (err == 0) {
+                ssize_t ret = aio_return(&clients[i].cb);
+                if (ret > 0) {
+                    char ch = clients[i].byte;
+                    if (ch == '\n' || ch == '\r') {
+                        process_line(i);
+                    } else if (clients[i].line_len < BUF_SIZE - 1) {
+                        clients[i].line[clients[i].line_len++] = ch;
+                    } else {
+                        clients[i].line_len = 0;
+                    }
+                    arm_read(i);
+                } else if (ret == 0) {
+                    printf("\n[СЕРВЕР] Клиент %d отключился (EOF). Осталось: %d\n",
+                           clients[i].id, client_count - 1);
+                    close(clients[i].fd); clients[i].fd = -1; clients[i].active = 0; client_count--;
+                } else {
+                    perror("aio_return");
+                    close(clients[i].fd); clients[i].fd = -1; clients[i].active = 0; client_count--;
                 }
             }
-
-            if (slot == -1) {
-                fprintf(stderr, "Maximum number of clients reached\n");
-                close(fd);
-                continue;
-            }
-
-            clients[slot].fd = fd;
-            clients[slot].active = 1;
-
-            if (start_read(&clients[slot]) == -1)
-                close_client(&clients[slot]);
         }
-
-        /*
-         * Ждём уведомление об окончании чтения.
-         * Тайм-аут нужен, чтобы периодически проверять accept().
-         */
-        timeout.tv_sec = 0;
-        timeout.tv_nsec = 100000000L;
-
-        siginfo_t info;
-        int sig = sigtimedwait(&signals, &info, &timeout);
-
-        if (sig == -1) {
-            if (errno == EAGAIN || errno == EINTR)
-                continue;
-
-            perror("sigtimedwait");
-            break;
-        }
-
-        struct client *c = info.si_value.sival_ptr;
-        if (c == NULL || !c->active)
-            continue;
-
-        int error = aio_error(&c->request);
-        if (error == EINPROGRESS)
-            continue;
-
-        if (error != 0) {
-            fprintf(stderr, "Asynchronous read failed: %s\n",
-                    strerror(error));
-            close_client(c);
-            continue;
-        }
-
-        ssize_t n = aio_return(&c->request);
-
-        if (n <= 0) {
-            if (n == -1)
-                perror("aio_return/read");
-            close_client(c);
-            continue;
-        }
-
-        for (ssize_t i = 0; i < n; i++) {
-            c->buffer[i] =
-                (char)toupper((unsigned char)c->buffer[i]);
-        }
-
-        size_t sent = 0;
-        while (sent < (size_t)n) {
-            ssize_t w = write(STDOUT_FILENO,
-                              c->buffer + sent,
-                              (size_t)n - sent);
-
-            if (w == -1) {
-                if (errno == EINTR)
-                    continue;
-                perror("write");
-                break;
-            }
-
-            sent += (size_t)w;
-        }
-
-        /* Снова начинаем асинхронное чтение этого клиента. */
-        if (c->active && start_read(c) == -1)
-            close_client(c);
+        usleep(10000);
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) {
-        if (clients[i].active) {
-            /*
-             * Перед закрытием ждём завершения активного запроса.
-             */
-            while (aio_error(&clients[i].request) == EINPROGRESS) {
-                const struct aiocb *list[1] = { &clients[i].request };
-                aio_suspend(list, 1, NULL);
-            }
-            (void)aio_return(&clients[i].request);
-            close_client(&clients[i]);
-        }
-    }
-
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].active) { aio_cancel(clients[i].fd, &clients[i].cb); close(clients[i].fd); }
     close(server_fd);
     unlink(SOCKET_PATH);
-    return EXIT_FAILURE;
+    printf("\n[СЕРВЕР] Завершение работы.\n");
+    return 0;
 }

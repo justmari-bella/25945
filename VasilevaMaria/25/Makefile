@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -std=c99 -O2
+CFLAGS = -Wall
 TARGET = pipe_upper
 SRC = pipe_upper.c
 
